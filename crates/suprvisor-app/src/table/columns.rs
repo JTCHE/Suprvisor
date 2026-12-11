@@ -77,4 +77,5 @@ pub enum Key {
     Section(Section),
     Group(Option<Section>, String), // lowercase exe name
     Proc(u32, i64),                 // pid, create time
+    Unlisted(&'static str),         // CPU that no process row shows; the row label
 }

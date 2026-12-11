@@ -208,6 +208,7 @@ impl App {
         self.got_data |= !self.snap.procs.is_empty();
         self.table.procs = self.snap.procs.clone();
         self.table.titles = self.snap.titles.clone();
+        (self.table.interrupts, self.table.exited) = (self.snap.system.interrupts, self.snap.system.exited);
         if self.performance {
             self.dirty = true;
         } else {
@@ -256,12 +257,12 @@ impl App {
         self.dirty = true;
     }
 
-    /// Rows End task acts on: the selected rows that are not section headers.
+    /// Rows End task acts on: the selected process and group rows.
     fn end_rows(&self) -> Vec<usize> {
         if self.performance {
             return Vec::new();
         }
-        self.table.marked_rows().into_iter().filter(|&i| !matches!(self.table.rows[i].key, Key::Section(_))).collect()
+        self.table.marked_rows().into_iter().filter(|&i| matches!(self.table.rows[i].key, Key::Proc(..) | Key::Group(..))).collect()
     }
 
     fn rebuild(&mut self) {

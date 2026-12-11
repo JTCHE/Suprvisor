@@ -32,6 +32,9 @@ pub struct Row {
 pub struct Table {
     pub procs: Arc<Vec<Proc>>,
     pub titles: Arc<HashMap<u32, String>>,
+    /// Machine CPU shares that no process row shows: interrupts and DPCs, exited processes.
+    pub interrupts: f32,
+    pub exited: f32,
     pub rows: Vec<Row>,
     pub sort: Col,
     pub desc: bool,
@@ -56,6 +59,8 @@ impl Table {
         Self {
             procs: Arc::default(),
             titles: Arc::default(),
+            interrupts: 0.0,
+            exited: 0.0,
             rows: Vec::new(),
             sort,
             desc,
@@ -250,5 +255,16 @@ mod tests {
         t.filter = "sync".into();
         t.rebuild();
         assert!(t.marked.is_empty(), "filtered-out rows are not selected");
+    }
+
+    #[test]
+    fn unlisted_cpu_rows() {
+        let mut t = table(vec![p(4, 0, "System", "", 1.0)], &[]);
+        (t.interrupts, t.exited) = (2.0, 0.0);
+        t.rebuild();
+        assert_eq!(labels(&t), ["Windows processes (2)", " System", " System interrupts"], "a zero share shows no row");
+        let row = &t.rows[2];
+        assert!(row.pid.is_none() && row.procs.is_empty() && (row.v.cpu - 2.0).abs() < 1e-3);
+        assert!(t.keys(0..3).iter().all(|&(pid, _)| pid == 4), "nothing to refresh or end");
     }
 }

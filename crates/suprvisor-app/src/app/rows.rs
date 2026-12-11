@@ -81,7 +81,7 @@ impl App {
             match self.table.rows[i].key {
                 Key::Proc(pid, created) => targets.push((pid, created)),
                 Key::Group(..) => targets.extend(self.table.keys(i..i + 1)),
-                Key::Section(_) => {}
+                Key::Section(_) | Key::Unlisted(_) => {}
             }
         }
         targets.sort_unstable();

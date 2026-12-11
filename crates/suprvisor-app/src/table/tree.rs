@@ -100,6 +100,13 @@ impl Table {
         Node { key, lower: label.to_lowercase(), label, detail, pid: None, rep, v, procs, children }
     }
 
+    /// A row for CPU time that no process shows: no pid, no process to end or refresh.
+    fn unlisted_node(label: &'static str, cpu: f32) -> Node {
+        let v = Values { cpu, ..Default::default() };
+        let (lower, detail) = (label.to_lowercase(), String::new());
+        Node { key: Key::Unlisted(label), label: label.to_owned(), lower, detail, pid: None, rep: None, v, procs: Vec::new(), children: Vec::new() }
+    }
+
     pub(super) fn tree(&self) -> Vec<Node> {
         // Group by exe name, in a section.
         let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
@@ -133,6 +140,12 @@ impl Table {
                 Self::parent_node(Key::Group(section, name), label, format!("({})", members.len()), Some(members[0]), roots)
             };
             sections.entry(section).or_default().push(node);
+        }
+        for (label, cpu) in [("System interrupts", self.interrupts), ("Exited processes", self.exited)] {
+            if cpu > 0.0 {
+                let section = self.grouped.then_some(Section::Windows);
+                sections.entry(section).or_default().push(Self::unlisted_node(label, cpu));
+            }
         }
         if !self.grouped {
             return sections.remove(&None).unwrap_or_default();
