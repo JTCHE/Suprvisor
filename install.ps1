@@ -43,7 +43,11 @@ try {
     # Wait for the old copy to exit: a fixed sleep lost the race on a loaded machine.
     if (Test-Path $exe) { & $exe --exit; Get-Process suprvisor -ErrorAction SilentlyContinue | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue }
     New-Item -ItemType Directory -Force $dir | Out-Null
-    Copy-Item "$PSScriptRoot\target\release\suprvisor.exe" $exe -Force
+    # Windows can hold the file for a moment after the process exits: retry for up to 5 s.
+    foreach ($attempt in 1..20) {
+        try { Copy-Item "$PSScriptRoot\target\release\suprvisor.exe" $exe -Force; break }
+        catch { if ($attempt -eq 20) { throw }; Start-Sleep -Milliseconds 250 }
+    }
     Say "Copied $exe"
 
     # 2. Two tasks that run elevated with no UAC prompt: Suprvisor, hidden in the tray (at logon, and
