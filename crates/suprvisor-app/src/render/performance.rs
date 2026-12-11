@@ -10,14 +10,15 @@ use windows::core::Result;
 use super::text::*;
 use super::*;
 
-/// One Performance graph.
+/// One Performance card: its graph and the stats under it.
 struct Graph {
     name: &'static str,
     value: String,
-    detail: String,
-    facts: String, // a second detail line
-    max: f64, // value at the top of the graph
+    stats: Vec<(&'static str, String)>, // label, value
+    scale: Option<String>,              // the top of an auto-scaled graph
+    max: f64,                           // value at the top of the graph
     series: Vec<f64>,
+    second: Vec<f64>, // a second direction, drawn as a plain line; its stats are the first two
 }
 
 /// 1, 2 or 5 times a power of ten, at least `v`: a readable top for an auto-scaled graph.
@@ -26,115 +27,82 @@ fn nice(v: f64) -> f64 {
     [1.0, 2.0, 5.0, 10.0].iter().map(|m| m * p).find(|&m| m >= v).unwrap_or(10.0 * p)
 }
 
-/// The parts that have a value, joined by dots.
-fn joined(parts: &[String]) -> String {
-    parts.iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join("  ·  ")
-}
-
-/// "up 3 d 4 h", "up 5 h 12 min".
+/// "3 d 4 h", "5 h 12 min".
 fn uptime(secs: u64) -> String {
     let (days, hours, minutes) = (secs / 86_400, secs / 3600 % 24, secs / 60 % 60);
-    if days > 0 { format!("up {days} d {hours} h") } else { format!("up {hours} h {minutes} min") }
+    if days > 0 { format!("{days} d {hours} h") } else { format!("{hours} h {minutes} min") }
 }
 
-/// `text` when `value` is above 0 (a sensor reports 0 when it has no reading), else nothing.
-fn reported(value: f32, text: impl FnOnce() -> String) -> String {
-    if value > 0.0 { text() } else { String::new() }
+/// The stats that have a reading: a sensor reports 0 when it has none.
+fn readings(stats: [(&'static str, f32, String); 4]) -> Vec<(&'static str, String)> {
+    stats.into_iter().filter(|(_, reading, _)| *reading > 0.0).map(|(label, _, text)| (label, text)).collect()
 }
 
-/// The sensor readings as card text.
-struct SensorText {
-    clock: String,
-    engine: String,
-    gpu: String,
-    memory: String,
+fn share(used: u64, total: u64) -> String {
+    if total > 0 { format!("{:.0}%", used as f64 * 100.0 / total as f64) } else { String::new() }
 }
 
-impl SensorText {
-    fn of(sensors: &Sensors) -> Self {
-        let gpu = &sensors.gpu;
-        let readings = [
-            reported(gpu.temperature, || format!("{:.0} °C", gpu.temperature)),
-            reported(gpu.power, || format!("power {:.0}%", gpu.power)),
-            reported(gpu.fan_rpm as f32, || format!("fan {} rpm", gpu.fan_rpm)),
-        ];
-        Self {
-            clock: reported(sensors.cpu_mhz, || format!("{:.2} GHz  ·  base {:.2} GHz", sensors.cpu_mhz / 1000.0, sensors.cpu_nominal_mhz / 1000.0)),
-            engine: joined(&["busiest engine".into(), reported(gpu.engine_mhz, || format!("{:.0} MHz", gpu.engine_mhz))]),
-            gpu: joined(&readings),
-            memory: reported(gpu.memory_mhz, || format!("memory clock {:.0} MHz", gpu.memory_mhz)),
-        }
+/// A memory card (RAM or VRAM): used of total, in use, available, and `extra`.
+fn memory(name: &'static str, used: u64, total: u64, extra: Option<(&'static str, String)>, series: Vec<f64>) -> Graph {
+    let mut stats = vec![("In use", share(used, total)), ("Available", format!("{:.1} GB", gb(total.saturating_sub(used))))];
+    stats.extend(extra);
+    Graph { name, value: format!("{:.1} / {:.0} GB", gb(used), gb(total)), stats, scale: None, max: total as f64, series, second: Vec::new() }
+}
+
+/// A throughput card: two directions, on a graph that scales to the last 60 s. A dash until
+/// the first rate arrives, as a rate needs two samples.
+fn throughput(name: &'static str, labels: [&'static str; 2], values: [u64; 2], unit: &str, series: [Vec<f64>; 2]) -> Graph {
+    let max = nice(series.iter().flatten().copied().fold(1e6, f64::max));
+    let fresh = series[0].is_empty();
+    let text = |value: u64| if fresh { "–".to_owned() } else { format!("{} {unit}", mbs(value)) };
+    let [first, second] = series;
+    Graph {
+        name,
+        value: text(values[0] + values[1]),
+        stats: vec![(labels[0], text(values[0])), (labels[1], text(values[1]))],
+        scale: Some(format!("{} {unit}", mbs(max as u64))),
+        max,
+        series: first,
+        second,
     }
 }
 
 fn graphs(s: &System, sensors: &Sensors, h: &VecDeque<System>) -> [Graph; 6] {
     let series = |f: &dyn Fn(&System) -> f64| h.iter().map(f).collect::<Vec<f64>>();
-    let share = |used: u64, total: u64| if total > 0 { format!("{:.0}% in use", used as f64 * 100.0 / total as f64) } else { String::new() };
-    let rate = |f: &dyn Fn(&System) -> f64| nice(series(f).into_iter().fold(1e6, f64::max));
-    let disk = |s: &System| (s.disk_read + s.disk_write) as f64;
-    let net = |s: &System| (s.net_recv + s.net_sent) as f64;
-    let text = SensorText::of(sensors);
+    let gpu = &sensors.gpu;
+    let cpu_stats = readings([
+        ("Speed", sensors.cpu_mhz, format!("{:.2} GHz", sensors.cpu_mhz / 1000.0)),
+        ("Base speed", sensors.cpu_nominal_mhz, format!("{:.2} GHz", sensors.cpu_nominal_mhz / 1000.0)),
+        ("Processors", s.cores.len() as f32, s.cores.len().to_string()),
+        ("Up time", s.uptime as f32, uptime(s.uptime)),
+    ]);
+    let gpu_stats = readings([
+        ("Clock", gpu.engine_mhz, format!("{:.0} MHz", gpu.engine_mhz)),
+        ("Temperature", gpu.temperature, format!("{:.0} °C", gpu.temperature)),
+        ("Power", gpu.power, format!("{:.0}%", gpu.power)),
+        // A fan at 0 rpm is stopped (idle), not unreported: it shows whenever the driver reports sensors.
+        ("Fan", gpu.temperature, format!("{} rpm", gpu.fan_rpm)),
+    ]);
+    let memory_clock = (gpu.memory_mhz > 0.0).then(|| ("Clock", format!("{:.0} MHz", gpu.memory_mhz)));
+    let commit = ("Committed", format!("{:.0} / {:.0} GB", gb(s.commit_used), gb(s.commit_limit)));
+    // Bits per second for the network, as on the Processes tab.
     [
-        Graph {
-            name: "CPU",
-            value: pct(s.cpu),
-            detail: text.clock,
-            facts: joined(&[format!("{} logical processors", s.cores.len()), uptime(s.uptime)]),
-            max: 100.0,
-            series: series(&|s| s.cpu as f64),
-        },
-        Graph {
-            name: "Memory",
-            value: format!("{:.1} / {:.0} GB", gb(s.ram_used), gb(s.ram_total)),
-            detail: share(s.ram_used, s.ram_total),
-            facts: format!("committed {:.0} / {:.0} GB", gb(s.commit_used), gb(s.commit_limit)),
-            max: s.ram_total as f64,
-            series: series(&|s| s.ram_used as f64),
-        },
-        Graph {
-            name: "GPU",
-            value: pct(s.gpu),
-            detail: text.engine,
-            facts: text.gpu,
-            max: 100.0,
-            series: series(&|s| s.gpu as f64),
-        },
-        Graph {
-            name: "VRAM",
-            value: format!("{:.1} / {:.0} GB", gb(s.vram_used), gb(s.vram_total)),
-            detail: share(s.vram_used, s.vram_total),
-            facts: text.memory,
-            max: s.vram_total as f64,
-            series: series(&|s| s.vram_used as f64),
-        },
-        Graph {
-            name: "Disk",
-            value: format!("{} MB/s", mbs(s.disk_read + s.disk_write)),
-            detail: format!("read {}  ·  write {} MB/s", mbs(s.disk_read), mbs(s.disk_write)),
-            facts: format!("scale {} MB/s", mbs(rate(&disk) as u64)),
-            max: rate(&disk),
-            series: series(&disk),
-        },
-        Graph {
-            name: "Network",
-            value: format!("{} MB/s", mbs(s.net_recv + s.net_sent)),
-            detail: format!("receive {}  ·  send {} MB/s", mbs(s.net_recv), mbs(s.net_sent)),
-            facts: format!("scale {} MB/s", mbs(rate(&net) as u64)),
-            max: rate(&net),
-            series: series(&net),
-        },
+        Graph { name: "CPU", value: pct(s.cpu), stats: cpu_stats, scale: None, max: 100.0, series: series(&|s| s.cpu as f64), second: Vec::new() },
+        memory("Memory", s.ram_used, s.ram_total, Some(commit), series(&|s| s.ram_used as f64)),
+        // GPU load is a rate over engine time: a dash until the first one arrives.
+        Graph { name: "GPU", value: if h.is_empty() { "–".to_owned() } else { pct(s.gpu) }, stats: gpu_stats, scale: None, max: 100.0, series: series(&|s| s.gpu as f64), second: Vec::new() },
+        memory("VRAM", s.vram_used, s.vram_total, memory_clock, series(&|s| s.vram_used as f64)),
+        throughput("Disk", ["Read", "Write"], [s.disk_read, s.disk_write], "MB/s", [series(&|s| s.disk_read as f64), series(&|s| s.disk_write as f64)]),
+        throughput("Network", ["Receive", "Send"], [s.net_recv * 8, s.net_sent * 8], "Mbps", [series(&|s| (s.net_recv * 8) as f64), series(&|s| (s.net_sent * 8) as f64)]),
     ]
 }
 
-/// Columns for a grid of `n` cells in a `w` x `h` area: the count that gives the biggest cells
-/// with a width about `aspect` times their height. A count that fills every row wins when its
-/// cells are at most 15% smaller.
-pub fn grid(n: usize, w: f32, h: f32, aspect: f32) -> usize {
-    let n = n.max(1);
-    let size = |c: usize| (w / c as f32 / aspect).min(h / n.div_ceil(c) as f32);
-    let by_size = |&a: &usize, &b: &usize| size(a).total_cmp(&size(b));
-    let best = (1..=n).max_by(by_size).unwrap_or(1);
-    (1..=n).filter(|c| n % c == 0 && size(*c) >= 0.85 * size(best)).max_by(by_size).unwrap_or(best)
+/// The points of `series` in `r`: 60 one-second slots, the newest sample at the right edge.
+fn trace(r: D2D_RECT_F, series: &[f64], max: f64) -> Vec<windows_numerics::Vector2> {
+    let step = (r.right - r.left) / 59.0;
+    let n = series.len();
+    let y = |v: f64| r.bottom - ((v / max).clamp(0.0, 1.0) as f32) * (r.bottom - r.top);
+    series.iter().enumerate().map(|(k, &v)| v2(r.right - (n - 1 - k) as f32 * step, y(v))).collect()
 }
 
 impl Renderer {
@@ -152,35 +120,38 @@ impl Renderer {
     }
 
     /// A 60 s graph of `series` (oldest first, one value per second) in `r`, 0 at the bottom and
-    /// `max` at the top: a line over a fill that fades down.
+    /// `max` at the top: a line over a fill that fades down, and `second` as a plain line, dimmer than the first.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn plot(&self, t: &ID2D1DeviceContext, r: D2D_RECT_F, series: &[f64], max: f64, b: &Brushes, grid: bool, width: f32) -> Result<()> {
+    pub(super) fn plot(&self, t: &ID2D1DeviceContext, r: D2D_RECT_F, series: &[f64], second: &[f64], max: f64, b: &Brushes, grid: bool, width: f32) -> Result<()> {
         unsafe {
+            t.FillRectangle(&r, &b.layer); // a well one step darker than the card
             t.DrawRectangle(&rect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5), &b.line, 1.0, None);
             if grid {
                 for k in 1..4 {
-                    let y = r.top + (r.bottom - r.top) * k as f32 / 4.0;
-                    t.DrawLine(v2(r.left, y), v2(r.right, y), &b.line, 0.5, None);
+                    // On a pixel centre, so each line is one crisp pixel.
+                    let y = (r.top + (r.bottom - r.top) * k as f32 / 4.0).round() + 0.5;
+                    t.DrawLine(v2(r.left, y), v2(r.right, y), &b.selected, 1.0, None); // lighter than the frame
                 }
             }
         }
         if series.len() < 2 || max <= 0.0 {
             return Ok(());
         }
-        // 60 one-second slots; the newest sample at the right edge.
-        let step = (r.right - r.left) / 59.0;
-        let n = series.len();
-        let y = |v: f64| r.bottom - ((v / max).clamp(0.0, 1.0) as f32) * (r.bottom - r.top);
-        let mut pts: Vec<windows_numerics::Vector2> = series.iter().enumerate().map(|(k, &v)| v2(r.right - (n - 1 - k) as f32 * step, y(v))).collect();
-        let line = self.path(&pts, false)?;
-        pts.push(v2(r.right, r.bottom));
-        pts.push(v2(r.right - (n - 1) as f32 * step, r.bottom));
-        let area = self.path(&pts, true)?;
+        let mut points = trace(r, series, max);
+        let line = self.path(&points, false)?;
+        let start = points[0].X;
+        points.push(v2(r.right, r.bottom));
+        points.push(v2(start, r.bottom));
+        let area = self.path(&points, true)?;
+        let second = if second.len() < 2 { None } else { Some(self.path(&trace(r, second, max), false)?) };
         unsafe {
             b.fill.SetStartPoint(v2(0.0, r.top));
             b.fill.SetEndPoint(v2(0.0, r.bottom));
             t.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_ALIASED);
             t.FillGeometry(&area, &b.fill, None);
+            if let Some(second) = &second {
+                t.DrawGeometry(second, &b.off, 1.0, None); // thinner too: an accent near grey must still read as first
+            }
             t.DrawGeometry(&line, &b.accent, width, None);
             t.PopAxisAlignedClip();
         }
@@ -191,25 +162,74 @@ impl Renderer {
     /// one small graph per logical processor.
     pub(super) fn performance(&mut self, t: &ID2D1DeviceContext, size: D2D_SIZE_F, f: &Frame, b: &Brushes) -> Result<()> {
         let cards = cards(f.nav_w, size.width, size.height);
-        for (i, (g, c)) in graphs(f.system, f.sensors, f.history).iter().zip(&cards).enumerate() {
-            let (l, top, r) = (c.left, c.top, c.right);
-            unsafe { t.FillRoundedRectangle(&rounded(l, top, r, c.bottom, 6.0), &b.hover) };
-            self.text(t, g.name, SECTION, rect(l + 12.0, top + 6.0, r - 12.0, top + 30.0), &b.text);
-            self.text(t, &g.value, HEAD_VALUE, rect(l + 12.0, top + 6.0, r - 12.0, top + 30.0), &b.text);
-            self.text(t, &g.detail, HEAD_LABEL_LEFT, rect(l + 12.0, top + 30.0, r - 12.0, top + 48.0), &b.dim);
-            self.text(t, &g.facts, HEAD_LABEL_LEFT, rect(l + 12.0, top + 50.0, r - 12.0, top + 68.0), &b.dim);
-            let area = rect(l + 12.0, top + 76.0, r - 12.0, c.bottom - 12.0);
-            if area.bottom - area.top < 8.0 {
+        let graphs = graphs(f.system, f.sensors, f.history);
+        // One column step for every card, from the widest stat, so the columns line up.
+        let step = graphs.iter().flat_map(|g| &g.stats).map(|stat| self.stat_width(stat)).fold(0.0, f32::max).ceil() + STAT_GAP;
+        let columns: Vec<usize> = graphs.iter().zip(&cards).map(|(g, c)| self.stat_columns(&g.stats, step, c.right - c.left - 2.0 * CARD_PAD)).collect();
+        let wanted: Vec<usize> = graphs.iter().zip(&columns).map(|(g, &columns)| g.stats.len().div_ceil(columns)).collect();
+        for (i, (g, c)) in graphs.iter().zip(&cards).enumerate() {
+            // Every card in a row of cards gets the same stat rows, so graphs and stats line up.
+            let row_wanted = cards.iter().zip(&wanted).filter(|(other, _)| other.top == c.top).map(|(_, &rows)| rows).max().unwrap_or(0);
+            let rows = stat_rows(*c, row_wanted);
+            let parts = card_parts(*c, rows);
+            unsafe { t.FillRoundedRectangle(&rounded(c.left, c.top, c.right, c.bottom, CARD_RADIUS), &b.hover) };
+            self.text(t, g.name, SECTION, parts.title, &b.text);
+            self.text(t, &g.value, CARD_VALUE, parts.value, &b.text);
+            self.stats(t, parts.stats, g, rows * columns[i], columns[i], step, b);
+            let area = parts.graph;
+            if !graph_shown(*c) {
                 continue;
             }
             if i == 0 && f.cores {
                 self.cores(t, area, f, b)?;
             } else {
-                self.plot(t, area, &g.series, g.max, b, true, 1.5)?;
+                self.plot(t, area, &g.series, &g.second, g.max, b, true, 1.5)?;
+            }
+            if let Some(scale) = &g.scale {
+                self.scale(t, area, scale, b);
             }
         }
         self.graph_switch(t, cards[0], f, b);
         Ok(())
+    }
+
+    /// The top of an auto-scaled graph, in its top right corner on a patch of the well, so a
+    /// high line passes under it, not through it.
+    fn scale(&mut self, t: &ID2D1DeviceContext, area: D2D_RECT_F, scale: &str, b: &Brushes) {
+        let width = self.width(scale, HEAD_LABEL).ceil();
+        let patch = rect(area.right - 1.0 - width - 12.0, area.top + 1.0, area.right - 1.0, area.top + 21.0);
+        unsafe { t.FillRectangle(&patch, &b.layer) };
+        self.text(t, scale, HEAD_LABEL, rect(patch.left, patch.top, patch.right - 6.0, patch.bottom), &b.dim);
+    }
+
+    fn stat_width(&self, (label, value): &(&'static str, String)) -> f32 {
+        self.width(label, HEAD_LABEL_LEFT).max(self.width(value, NAME))
+    }
+
+    /// The most stat columns, `step` apart, that fit in `width`: the last column needs only the
+    /// width of its own stats.
+    fn stat_columns(&self, stats: &[(&'static str, String)], step: f32, width: f32) -> usize {
+        let fits = |columns: usize| stats.iter().skip(columns - 1).step_by(columns).all(|stat| (columns - 1) as f32 * step + self.stat_width(stat) <= width);
+        (1..=stats.len()).rev().find(|&columns| fits(columns)).unwrap_or(1)
+    }
+
+    /// The first `shown` stats of `g` on a grid of `columns`, `step` apart from the left: a dim
+    /// label over its value. On a card with two lines, a mark after each label says which is which.
+    #[allow(clippy::too_many_arguments)]
+    fn stats(&mut self, t: &ID2D1DeviceContext, area: D2D_RECT_F, g: &Graph, shown: usize, columns: usize, step: f32, b: &Brushes) {
+        for (k, (label, value)) in g.stats.iter().take(shown).enumerate() {
+            let left = area.left + (k % columns) as f32 * step;
+            let top = area.top + (k / columns) as f32 * (2.0 * STAT_LABEL + STAT_ROW_GAP);
+            let right = left + step - STAT_GAP;
+            self.text(t, label, HEAD_LABEL_LEFT, rect(left, top, right, top + STAT_LABEL), &b.dim);
+            self.text(t, value, NAME, rect(left, top + STAT_LABEL, right, top + 2.0 * STAT_LABEL + 2.0), &b.text);
+            if !g.second.is_empty() && k < 2 {
+                // A square swatch, not a dash: a dash is the "no reading yet" value.
+                let mark = (left + self.width(label, HEAD_LABEL_LEFT) + 6.0).round();
+                let middle = (top + STAT_LABEL / 2.0).round();
+                unsafe { t.FillRoundedRectangle(&rounded(mark, middle - 3.0, mark + 6.0, middle + 3.0, 1.0), if k == 0 { &b.accent } else { &b.off }) };
+            }
+        }
     }
 
     /// One small graph per logical processor, in a grid that fills `area`.
@@ -220,18 +240,22 @@ impl Renderer {
         if n == 0 {
             return Ok(());
         }
-        let (aw, ah) = (area.right - area.left, area.bottom - area.top);
-        let c = grid(n, aw, ah, 1.6);
-        let r = n.div_ceil(c);
-        let cw = (aw - CELL_GAP * (c - 1) as f32) / c as f32;
-        let ch = (ah - CELL_GAP * (r - 1) as f32) / r as f32;
-        for (k, v) in cores.iter().enumerate() {
-            let l = area.left + (k % c) as f32 * (cw + CELL_GAP);
-            let tp = area.top + (k / c) as f32 * (ch + CELL_GAP);
+        let (area_width, area_height) = (area.right - area.left, area.bottom - area.top);
+        let columns = grid(n, area_width, area_height, 1.6);
+        let rows = n.div_ceil(columns);
+        let cell_width = (area_width - CELL_GAP * (columns - 1) as f32) / columns as f32;
+        // Whole-pixel rows, so every row has the same height and pitch.
+        let cell_height = ((area_height - CELL_GAP * (rows - 1) as f32) / rows as f32).floor();
+        // The load sits in a band over its graph, not on the line.
+        let band = if cell_height >= 32.0 && cell_width >= 44.0 { 16.0 } else { 0.0 };
+        for (k, load) in cores.iter().enumerate() {
+            let left = area.left + (k % columns) as f32 * (cell_width + CELL_GAP);
+            let top = area.top + (k / columns) as f32 * (cell_height + CELL_GAP);
+            let cell = rect(left.round(), top, (left + cell_width).round(), top + cell_height);
             let series: Vec<f64> = f.history.iter().map(|s| s.cores.get(k).copied().unwrap_or(0.0) as f64).collect();
-            self.plot(t, rect(l, tp, l + cw, tp + ch), &series, 100.0, b, false, 1.0)?;
-            if ch >= 22.0 && cw >= 44.0 {
-                self.text(t, &format!("{v:.0}%"), TINY_VALUE, rect(l + 4.0, tp + 1.0, l + cw - 4.0, tp + 14.0), &b.dim);
+            self.plot(t, rect(cell.left, cell.top + band, cell.right, cell.bottom), &series, &[], 100.0, b, false, 1.0)?;
+            if band > 0.0 {
+                self.text(t, &format!("{load:.0}%"), HEAD_LABEL_LEFT, rect(cell.left, cell.top - 2.0, cell.right, cell.top + band), &b.dim);
             }
         }
         Ok(())
@@ -239,18 +263,21 @@ impl Renderer {
 
     /// The Overall / Per core switch on the CPU card.
     fn graph_switch(&mut self, t: &ID2D1DeviceContext, card: D2D_RECT_F, f: &Frame, b: &Brushes) {
-        let segs = graph_modes(card);
+        let Some(segs) = graph_modes(card) else {
+            return;
+        };
         let all = rect(segs[0].left, segs[0].top, segs[1].right, segs[1].bottom);
         unsafe { t.DrawRoundedRectangle(&rounded(all.left + 0.5, all.top + 0.5, all.right - 0.5, all.bottom - 0.5, 4.0), &b.line, 1.0, None) };
         for (k, r) in segs.iter().enumerate() {
             let on = (k == 1) == f.cores;
-            let fill = if on { Some(&b.selected) } else if f.hot == Hot::GraphMode(k) { Some(&b.hover) } else { None };
-            if let Some(fill) = fill {
-                unsafe { t.FillRoundedRectangle(&rounded(r.left + 2.0, r.top + 2.0, r.right - 2.0, r.bottom - 2.0, 3.0), fill) };
+            if on {
+                unsafe { t.FillRoundedRectangle(&rounded(r.left + 2.0, r.top + 2.0, r.right - 2.0, r.bottom - 2.0, 3.0), &b.selected) };
             }
+            // Hover brightens the label only: a fill would look like the selected segment.
+            let bright = on || f.hot == Hot::GraphMode(k);
             let label = GRAPH_MODES[k];
             let inset = ((r.right - r.left - self.width(label, HEAD_LABEL_LEFT)) / 2.0).max(0.0);
-            self.text(t, label, HEAD_LABEL_LEFT, rect(r.left + inset, r.top, r.right, r.bottom), if on { &b.text } else { &b.dim });
+            self.text(t, label, HEAD_LABEL_LEFT, rect(r.left + inset, r.top, r.right, r.bottom), if bright { &b.text } else { &b.dim });
         }
         if self.ring_on(f, Focus::GraphMode) {
             self.ring(t, all, 4.0, b);
@@ -270,8 +297,9 @@ mod tests {
         assert_eq!(super::grid(24, 1100.0, 140.0, 1.6), 12, "24 cores in a wide strip: two rows of 12");
         assert_eq!(super::grid(1, 100.0, 100.0, 1.6), 1);
         assert_eq!(super::grid(24, 338.0, 200.0, 1.6), 6, "a CPU card: four full rows of 6, not five rows of 5");
-        assert_eq!(super::uptime(3 * 86_400 + 4 * 3600 + 59), "up 3 d 4 h");
-        assert_eq!(super::uptime(5 * 3600 + 12 * 60), "up 5 h 12 min");
-        assert_eq!(super::joined(&["a b".into(), String::new(), "c".into()]), "a b  ·  c", "an empty part leaves no dot");
+        assert_eq!(super::uptime(3 * 86_400 + 4 * 3600 + 59), "3 d 4 h");
+        assert_eq!(super::uptime(5 * 3600 + 12 * 60), "5 h 12 min");
+        let stats = super::readings([("A", 1.0, "a".into()), ("B", 0.0, "b".into()), ("C", 2.0, "c".into()), ("D", 0.0, "d".into())]);
+        assert_eq!(stats, [("A", "a".to_owned()), ("C", "c".to_owned())], "a sensor with no reading shows no stat");
     }
 }

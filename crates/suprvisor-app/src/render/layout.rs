@@ -109,28 +109,93 @@ pub const NAV_ITEMS: usize = 4;
 /// Navigation pane labels, by row. The open pane shows them; the closed pane, as tooltips.
 pub const NAV_LABELS: [&str; NAV_ITEMS] = ["", "Processes", "Performance", "Windows Task Manager"];
 
-/// The six Performance cards, in a grid under the page header that fits the window width.
+/// The six Performance cards under the page header, in the column count that gives the
+/// biggest cards. Edges on whole DIPs, so 1 DIP lines stay crisp.
 pub fn cards(nav_w: f32, width: f32, height: f32) -> Vec<D2D_RECT_F> {
-    const GAP: f32 = 12.0;
-    let (x0, y0, x1, y1) = (nav_w + PAD, TOP + PAD, width - PAD, height - PAD);
-    let cols = if x1 - x0 >= 900.0 { 3 } else if x1 - x0 >= 560.0 { 2 } else { 1 };
-    let rows = 6usize.div_ceil(cols);
-    let w = (x1 - x0 - GAP * (cols - 1) as f32) / cols as f32;
-    let h = (y1 - y0 - GAP * (rows - 1) as f32) / rows as f32;
+    // The page margin is the card gap; the left edge lines up with the page title.
+    let (x0, y0, x1, y1) = (nav_w + CARD_GAP, TOP + CARD_GAP, width - CARD_GAP, height - CARD_GAP);
+    let columns = grid(6, x1 - x0, y1 - y0, 1.4);
+    let rows = 6usize.div_ceil(columns);
+    let card_width = (x1 - x0 - CARD_GAP * (columns - 1) as f32) / columns as f32;
+    let card_height = (y1 - y0 - CARD_GAP * (rows - 1) as f32) / rows as f32;
     (0..6)
         .map(|i| {
-            let (l, t) = (x0 + (i % cols) as f32 * (w + GAP), y0 + (i / cols) as f32 * (h + GAP));
-            rect(l, t, l + w, t + h)
+            let left = x0 + (i % columns) as f32 * (card_width + CARD_GAP);
+            let top = y0 + (i / columns) as f32 * (card_height + CARD_GAP);
+            rect(left.round(), top.round(), (left + card_width).round(), (top + card_height).round())
         })
         .collect()
 }
 
-/// The CPU card's graph switch, right of its detail line, by mode: 0 overall, 1 per core.
+/// Columns for a grid of `n` cells in a `w` x `h` area: the count that gives the biggest cells
+/// with a width about `aspect` times their height. A count that fills every row wins when its
+/// cells are at most 15% smaller.
+pub fn grid(n: usize, w: f32, h: f32, aspect: f32) -> usize {
+    let n = n.max(1);
+    let size = |c: usize| (w / c as f32 / aspect).min(h / n.div_ceil(c) as f32);
+    let by_size = |&a: &usize, &b: &usize| size(a).total_cmp(&size(b));
+    let best = (1..=n).max_by(by_size).unwrap_or(1);
+    (1..=n).filter(|c| n % c == 0 && size(*c) >= 0.85 * size(best)).max_by(by_size).unwrap_or(best)
+}
+
+/// Performance card spacing. One token, the padding, also parts the groups (name and value,
+/// graph, stats) and the cards. Inside a group the gap is tight.
+pub const CARD_PAD: f32 = 16.0;
+pub const CARD_GAP: f32 = CARD_PAD;
+pub const CARD_RADIUS: f32 = 8.0;
+pub const STAT_LABEL: f32 = 18.0; // the label line of a stat; its value line follows
+pub const STAT_ROW_GAP: f32 = 8.0;
+pub const STAT_GAP: f32 = 12.0; // least space between two stat columns
+/// A graph shorter than this shows no history: the stats give way first.
+pub const MIN_GRAPH: f32 = 48.0;
+
+/// The parts of a Performance card, top to bottom.
+pub struct CardParts {
+    pub title: D2D_RECT_F,
+    pub value: D2D_RECT_F,
+    pub graph: D2D_RECT_F,
+    pub stats: D2D_RECT_F,
+}
+
+/// The parts of `card` with `stat_rows` rows of stats under the graph.
+pub fn card_parts(card: D2D_RECT_F, stat_rows: usize) -> CardParts {
+    let (left, right) = (card.left + CARD_PAD, card.right - CARD_PAD);
+    let title = rect(left, card.top + CARD_PAD - 2.0, right, card.top + CARD_PAD + 16.0);
+    let value = rect(left, title.bottom, right, title.bottom + 32.0);
+    let stats_height = stat_rows as f32 * 2.0 * STAT_LABEL + stat_rows.saturating_sub(1) as f32 * STAT_ROW_GAP;
+    let stats = rect(left, card.bottom - CARD_PAD - stats_height, right, card.bottom - CARD_PAD + 2.0);
+    let graph_top = value.bottom + CARD_PAD - 4.0;
+    let graph_bottom = if stat_rows == 0 { card.bottom - CARD_PAD } else { stats.top - CARD_PAD + 2.0 };
+    CardParts { title, value, graph: rect(left, graph_top, right, graph_bottom.max(graph_top)), stats }
+}
+
+/// The most rows of stats, up to `wanted`, that leave the graph at least MIN_GRAPH tall.
+pub fn stat_rows(card: D2D_RECT_F, wanted: usize) -> usize {
+    let graph_height = |rows: usize| {
+        let graph = card_parts(card, rows).graph;
+        graph.bottom - graph.top
+    };
+    (0..=wanted).rev().find(|&rows| graph_height(rows) >= MIN_GRAPH).unwrap_or(0)
+}
+
+/// Whether `card` is tall enough to show its graph.
+pub fn graph_shown(card: D2D_RECT_F) -> bool {
+    let graph = card_parts(card, 0).graph;
+    graph.bottom - graph.top >= MIN_GRAPH
+}
+
+/// The CPU card's graph switch, at the right of its value line, by mode: 0 overall, 1 per core.
 pub const GRAPH_MODES: [&str; 2] = ["Overall", "Per core"];
 
-pub fn graph_modes(card: D2D_RECT_F) -> [D2D_RECT_F; 2] {
-    let (t, b, r) = (card.top + 28.0, card.top + 50.0, card.right - 12.0);
-    [rect(r - 136.0, t, r - 68.0, b), rect(r - 68.0, t, r, b)]
+/// None when the card is too short for a graph: then there is nothing to switch.
+pub fn graph_modes(card: D2D_RECT_F) -> Option<[D2D_RECT_F; 2]> {
+    let value = card_parts(card, 0).value;
+    // Centred on the cap height of the value, not on its line box.
+    let (top, right) = (value.top + 5.0, value.right);
+    let bottom = top + 24.0;
+    // Segments narrow in a narrow card, so the switch keeps clear of a value as wide as "100%".
+    let segment = ((value.right - value.left - 72.0) / 2.0).clamp(56.0, 68.0).floor();
+    graph_shown(card).then(|| [rect(right - 2.0 * segment, top, right - segment, bottom), rect(right - segment, top, right, bottom)])
 }
 
 /// Navigation pane row under a point.

@@ -211,7 +211,11 @@ impl Collect {
             trace::record("sensors", t, 0);
         }
         if self.sampled.is_none_or(|t| t.elapsed() >= Duration::from_millis(900)) {
-            self.sampled = Some(Instant::now());
+            // The first sample has no previous one to diff against: its rates read 0.
+            let first = self.sampled.replace(Instant::now()).is_none();
+            if first {
+                return;
+            }
             if self.history.len() == HISTORY {
                 self.history.pop_front();
             }

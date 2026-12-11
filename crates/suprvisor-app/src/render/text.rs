@@ -20,7 +20,7 @@ pub(super) const HEAD_LABEL_LEFT: usize = 5;
 pub(super) const GLYPH: usize = 6;
 pub(super) const ICON: usize = 7; // navigation and button icons
 pub(super) const SEARCH: usize = 8; // the search text: no trimming
-pub(super) const TINY_VALUE: usize = 9; // the load on each CPU core graph
+pub(super) const CARD_VALUE: usize = 9; // the main value of a Performance card
 
 /// Format, box size in 1/4 DIPs, where the dimmed part starts, text.
 pub(super) type LayoutKey = (usize, u32, u32, u32, String);
@@ -129,7 +129,7 @@ impl Renderer {
                 format(&dwrite, w!("Segoe Fluent Icons"), 10.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER)?,
                 format(&dwrite, w!("Segoe Fluent Icons"), 16.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER)?,
                 search,
-                format(&dwrite, text, 10.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, trail)?,
+                format(&dwrite, w!("Segoe UI Variable Display"), 24.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, lead)?,
             ],
             layouts: HashMap::new(),
             prev: HashMap::new(),

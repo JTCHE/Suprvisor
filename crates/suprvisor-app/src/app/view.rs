@@ -101,7 +101,7 @@ impl App {
         if self.performance {
             let card = render::cards(self.nav_w, w, h)[0];
             return render::graph_modes(card)
-                .iter()
+                .iter().flatten()
                 .position(|r| (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y))
                 .map_or(Hit::None, Hit::GraphMode);
         }

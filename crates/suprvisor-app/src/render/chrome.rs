@@ -33,7 +33,7 @@ impl Brushes {
         let dim = theme.text_secondary;
         let brush = |c: u32, a: f32| unsafe { t.CreateSolidColorBrush(&color(c, a), None) };
         let wash = if theme.dark { 0xFFFFFF } else { 0x000000 };
-        let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: color(theme.accent, 0.38) }, D2D1_GRADIENT_STOP { position: 1.0, color: color(theme.accent, 0.04) }];
+        let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: color(theme.accent, 0.5) }, D2D1_GRADIENT_STOP { position: 1.0, color: color(theme.accent, 0.04) }];
         let fill = unsafe {
             let s = ID2D1RenderTarget::CreateGradientStopCollection(t, &stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
             let p = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: v2(0.0, 0.0), endPoint: v2(0.0, 1.0) };
@@ -229,10 +229,12 @@ impl Renderer {
     fn page_header(&mut self, t: &ID2D1DeviceContext, w: f32, f: &Frame, b: &Brushes) {
         let cl = f.nav_w;
         let x = cl + PAD + 4.0;
-        self.text(t, if f.performance { "Performance" } else { "Processes" }, SECTION, rect(x, TITLE, x + 160.0, TOP), &b.text);
-        if !f.performance {
-            self.text(t, &format!("{} processes", f.processes), NAME, rect(x + 96.0, TITLE, x + 260.0, TOP), &b.dim);
-        }
+        let title = if f.performance { "Performance" } else { "Processes" };
+        self.text(t, title, SECTION, rect(x, TITLE, x + 160.0, TOP), &b.text);
+        // The process count, or the time span of every graph.
+        let note = if f.performance { "Last 60 seconds".to_owned() } else { format!("{} processes", f.processes) };
+        let note_left = x + self.width(title, SECTION).ceil() + 16.0;
+        self.text(t, &note, NAME, rect(note_left, TITLE, note_left + 200.0, TOP), &b.dim);
         let mut buttons = vec![("\u{E768}", "Run new task".to_owned())];
         if !f.performance {
             buttons.push(("\u{E733}", if f.ending > 1 { format!("End {} tasks", f.ending) } else { "End task".to_owned() }));
