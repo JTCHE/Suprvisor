@@ -46,7 +46,8 @@ const SLOW_READ: Duration = Duration::from_millis(1);
 const SLOW_EVERY: Duration = Duration::from_secs(3);
 
 impl Tracked {
-    /// New CPU time read at `now`: updates CPU, RAM, GPU and VRAM.
+    /// New CPU time read at `now`: updates CPU, RAM, GPU and VRAM. `now` is the time of this
+    /// row's read, not of the scan start: under load one scan takes up to ~1 s.
     fn update(&mut self, gpu: &gpu::Adapters, cpus: u32, cpu_time: i64, now: Instant) {
         if let Some(ws) = handles::private_ws(self.handle) {
             self.p.private_ws = ws;
@@ -133,7 +134,6 @@ impl Collector {
     pub fn scan(&mut self) -> Vec<Proc> {
         self.generation += 1;
         let generation = self.generation;
-        let now = Instant::now();
         for h in handles::walk() {
             let read = Instant::now();
             let Some((create, cpu_time)) = handles::times(h) else {
@@ -149,10 +149,10 @@ impl Collector {
                 }
                 t.seen = generation;
                 t.slow = read.elapsed() >= SLOW_READ;
-                t.update(&self.gpu, self.cpus, cpu_time, now);
+                t.update(&self.gpu, self.cpus, cpu_time, read);
                 continue;
             }
-            let mut t = self.track(key, h, now);
+            let mut t = self.track(key, h, read);
             t.cpu_time = cpu_time;
             t.seen = generation;
             self.tracked.insert(key, t);
@@ -209,7 +209,7 @@ impl Collector {
             if !t.slow || now - t.at >= SLOW_EVERY {
                 let read = Instant::now();
                 if let Some((_, cpu_time)) = handles::times(t.handle) {
-                    t.update(&self.gpu, self.cpus, cpu_time, now);
+                    t.update(&self.gpu, self.cpus, cpu_time, read);
                 }
                 t.slow = read.elapsed() >= SLOW_READ;
             }
