@@ -3,7 +3,7 @@
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessorPerformanceInformation};
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
-use windows::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetSystemTimes};
 
 pub fn logical_cpus() -> u32 {
@@ -16,11 +16,23 @@ pub fn filetime_now() -> i64 {
     ((time.dwHighDateTime as u64) << 32 | time.dwLowDateTime as u64) as i64
 }
 
-/// (used, total) physical memory in bytes.
-pub fn memory() -> (u64, u64) {
+/// Physical memory and commit, in bytes.
+pub struct Memory {
+    pub used: u64,
+    pub total: u64,
+    pub commit_used: u64,
+    pub commit_limit: u64,
+}
+
+pub fn memory() -> Memory {
     let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
     let _ = unsafe { GlobalMemoryStatusEx(&mut m) };
-    (m.ullTotalPhys - m.ullAvailPhys, m.ullTotalPhys)
+    // "PageFile" here is the commit charge: RAM plus page files.
+    Memory { used: m.ullTotalPhys - m.ullAvailPhys, total: m.ullTotalPhys, commit_used: m.ullTotalPageFile - m.ullAvailPageFile, commit_limit: m.ullTotalPageFile }
+}
+
+pub fn uptime() -> u64 {
+    (unsafe { GetTickCount64() }) / 1000
 }
 
 /// Dedicated VRAM of all hardware adapters, in bytes. Fixed while the machine runs.

@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use windows::Win32::Foundation::HANDLE;
 
-use crate::{Proc, System, gpu, handles, io, net, procs, system};
+use crate::{Proc, Sensors, System, clock, gpu, handles, io, net, procs, system};
 
 mod tracked;
 use tracked::{MIN_RATE_SECS, SLOW_EVERY, SLOW_READ, Tracked, cpu_share};
@@ -16,6 +16,7 @@ pub struct Collector {
     net: net::Net,
     gpu: gpu::Adapters,
     cpu_times: system::SystemTimes,
+    clock: Option<clock::Clock>,
     tracked: HashMap<(u32, i64), Tracked>,
     generation: u64,
     cpus: u32,
@@ -35,6 +36,7 @@ impl Collector {
             net: net::Net::new(),
             gpu: gpu::Adapters::new(),
             cpu_times: system::SystemTimes::default(),
+            clock: clock::Clock::new(),
             tracked: HashMap::new(),
             generation: 0,
             cpus: system::logical_cpus(),
@@ -49,7 +51,7 @@ impl Collector {
     /// `all_gpu_engines`: also read the idle GPU engines (~10 ms), to see one that became busy.
     /// Without it, only the engines busy at the last full read are read (~20 us).
     pub fn system(&mut self, all_gpu_engines: bool) -> System {
-        let (ram_used, ram_total) = system::memory();
+        let memory = system::memory();
         let (gpu, vram_used) = self.gpu.system(all_gpu_engines);
         let io = self.io.collect();
         let (cores, interrupts) = self.cpu_times.cores(self.cpus);
@@ -58,8 +60,11 @@ impl Collector {
             cores,
             interrupts,
             exited: self.exited,
-            ram_used,
-            ram_total,
+            uptime: system::uptime(),
+            ram_used: memory.used,
+            ram_total: memory.total,
+            commit_used: memory.commit_used,
+            commit_limit: memory.commit_limit,
             gpu,
             vram_used,
             vram_total: self.vram_total,
@@ -68,6 +73,12 @@ impl Collector {
             net_recv: io.net_recv,
             net_sent: io.net_sent,
         }
+    }
+
+    /// CPU clock (averaged since the previous call) and GPU sensors.
+    pub fn sensors(&mut self) -> Sensors {
+        let (cpu_mhz, cpu_nominal_mhz) = self.clock.as_mut().map_or((0.0, 0.0), clock::Clock::mhz);
+        Sensors { cpu_mhz, cpu_nominal_mhz, gpu: self.gpu.sensors() }
     }
 
     /// The process list. New processes have zero rates until the next read.
@@ -271,6 +282,9 @@ mod tests {
         assert!(all.iter().all(|p| (0.0..=100.0).contains(&p.cpu) && (0.0..=100.0).contains(&p.gpu)));
         assert!((0.0..=100.0).contains(&s.cpu));
         assert!((0.0..=100.0).contains(&s.interrupts) && (0.0..=100.0).contains(&s.exited));
+        assert!(s.uptime > 0 && s.commit_used > 0 && s.commit_used <= s.commit_limit);
+        let sensors = c.sensors();
+        assert!(sensors.cpu_nominal_mhz > 0.0 && sensors.cpu_mhz > 0.0, "{sensors:?}");
         assert_eq!(s.cores.len(), system::logical_cpus() as usize, "one value per logical processor");
         assert!(s.cores.iter().all(|c| (0.0..=100.0).contains(c)));
         assert!(s.ram_used > 0 && s.ram_used < s.ram_total);
