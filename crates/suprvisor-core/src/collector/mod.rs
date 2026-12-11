@@ -20,6 +20,8 @@ pub struct Collector {
     generation: u64,
     cpus: u32,
     vram_total: u64,
+    scanned_at: Option<Instant>, // the last scan or scan_full
+    exited: f32,                 // CPU share of the processes that exited before the last scan
 }
 
 // The handles are plain kernel handles, usable from any thread.
@@ -37,6 +39,8 @@ impl Collector {
             generation: 0,
             cpus: system::logical_cpus(),
             vram_total: system::vram_total(),
+            scanned_at: None,
+            exited: 0.0,
         })
     }
 
@@ -48,9 +52,12 @@ impl Collector {
         let (ram_used, ram_total) = system::memory();
         let (gpu, vram_used) = self.gpu.system(all_gpu_engines);
         let io = self.io.collect();
+        let (cores, interrupts) = self.cpu_times.cores(self.cpus);
         System {
             cpu: self.cpu_times.cpu(),
-            cores: self.cpu_times.cores(self.cpus),
+            cores,
+            interrupts,
+            exited: self.exited,
             ram_used,
             ram_total,
             gpu,
@@ -86,12 +93,12 @@ impl Collector {
                 continue;
             }
             let mut t = self.track(key, h, read);
-            t.cpu_time = cpu_time;
+            (t.cpu_time, t.p.cpu) = (cpu_time, self.first_share(create, cpu_time));
             t.seen = generation;
             self.tracked.insert(key, t);
         }
         // Exited processes drop here (closing their handles). Unopenable ones wait for scan_full.
-        self.tracked.retain(|_, t| t.seen == generation || t.handle.is_invalid());
+        self.retire(|_, t| t.seen != generation && !t.handle.is_invalid());
         self.listed()
     }
 
@@ -106,7 +113,7 @@ impl Collector {
             if !self.tracked.contains_key(&key) {
                 let h = handles::open_limited(r.pid).unwrap_or_default();
                 let mut t = self.track(key, h, now);
-                t.cpu_time = r.counters.cpu_time;
+                (t.cpu_time, t.p.cpu) = (r.counters.cpu_time, self.first_share(r.create_time, r.counters.cpu_time));
                 t.p.parent_pid = r.parent_pid;
                 self.tracked.insert(key, t);
             }
@@ -124,7 +131,7 @@ impl Collector {
                 }
             }
         }
-        self.tracked.retain(|k, _| alive.contains(k));
+        self.retire(|k, _| !alive.contains(k));
         Ok(self.listed())
     }
 
@@ -154,6 +161,34 @@ impl Collector {
             (p.cpu, p.private_ws, p.gpu, p.vram) = (t.p.cpu, t.p.private_ws, t.p.gpu, t.p.vram);
             (p.io_read, p.io_write) = (t.p.io_read, t.p.io_write);
         }
+    }
+
+    /// Drops the processes that `gone` names, and sets `exited` from the CPU time they used since
+    /// their last read. Their handles still read the times of the exited process.
+    fn retire(&mut self, gone: impl Fn(&(u32, i64), &Tracked) -> bool) {
+        let now = Instant::now();
+        let mut busy = 0;
+        self.tracked.retain(|key, t| {
+            if !gone(key, t) {
+                return true;
+            }
+            if let Some((_, cpu_time)) = handles::times(t.handle) {
+                busy += (cpu_time - t.cpu_time).max(0);
+            }
+            false
+        });
+        let secs = self.scanned_at.map_or(0.0, |at| (now - at).as_secs_f64());
+        self.exited = if secs > 0.0 { cpu_share(self.cpus, busy, secs) } else { 0.0 };
+        self.scanned_at = Some(now);
+    }
+
+    /// CPU share of a process seen for the first time. One that started after the last scan used
+    /// all its CPU time since then; an older one was missed (unopenable) and gets a rate later.
+    fn first_share(&self, create: i64, cpu_time: i64) -> f32 {
+        let Some(at) = self.scanned_at else { return 0.0 };
+        let secs = at.elapsed().as_secs_f64();
+        let age = (system::filetime_now() - create) as f64 / 1e7;
+        if age < secs { cpu_share(self.cpus, cpu_time, secs) } else { 0.0 }
     }
 
     /// The tracked processes, with their network rates.
@@ -235,6 +270,7 @@ mod tests {
         assert_eq!(pids.len(), all.len(), "pids unique");
         assert!(all.iter().all(|p| (0.0..=100.0).contains(&p.cpu) && (0.0..=100.0).contains(&p.gpu)));
         assert!((0.0..=100.0).contains(&s.cpu));
+        assert!((0.0..=100.0).contains(&s.interrupts) && (0.0..=100.0).contains(&s.exited));
         assert_eq!(s.cores.len(), system::logical_cpus() as usize, "one value per logical processor");
         assert!(s.cores.iter().all(|c| (0.0..=100.0).contains(c)));
         assert!(s.ram_used > 0 && s.ram_used < s.ram_total);

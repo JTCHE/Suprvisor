@@ -3,11 +3,17 @@
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessorPerformanceInformation};
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
-use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetSystemTimes};
 
 pub fn logical_cpus() -> u32 {
     unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }
+}
+
+/// The time now, in the units and epoch of a process create time.
+pub fn filetime_now() -> i64 {
+    let time = unsafe { GetSystemTimeAsFileTime() };
+    ((time.dwHighDateTime as u64) << 32 | time.dwLowDateTime as u64) as i64
 }
 
 /// (used, total) physical memory in bytes.
@@ -33,6 +39,7 @@ pub fn vram_total() -> u64 {
 pub struct SystemTimes {
     prev: Option<(u64, u64)>, // (idle, kernel + user); kernel time includes idle time
     cores: Vec<(u64, u64)>,   // the same, per logical processor
+    interrupts: (u64, u64),   // (DPC + interrupt, kernel + user) over all logical processors
 }
 
 /// SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION.
@@ -69,21 +76,27 @@ impl SystemTimes {
         pct
     }
 
-    /// 0-100 per logical processor since the previous call; 0 on the first call. One kernel call (~5 us).
+    /// 0-100 per logical processor since the previous call, and the share of the machine spent in
+    /// interrupts and DPCs (no process is charged for it); 0 on the first call. One kernel call (~5 us).
     /// ponytail: the processor group of this thread only (up to 64 logical processors); machines
     /// with more need NtQuerySystemInformationEx per group.
-    pub fn cores(&mut self, n: u32) -> Vec<f32> {
+    pub fn cores(&mut self, n: u32) -> (Vec<f32>, f32) {
         let mut buf = vec![CoreTimes::default(); n.max(1) as usize];
         let bytes = (buf.len() * size_of::<CoreTimes>()) as u32;
         let mut got = 0;
         let r = unsafe { NtQuerySystemInformation(SystemProcessorPerformanceInformation, buf.as_mut_ptr().cast(), bytes, &mut got) };
         if r.is_err() {
-            return Vec::new();
+            return (Vec::new(), 0.0);
         }
         buf.truncate(got as usize / size_of::<CoreTimes>());
         let now: Vec<(u64, u64)> = buf.iter().map(|c| (c.idle as u64, (c.kernel + c.user) as u64)).collect();
         let out = now.iter().enumerate().map(|(i, &t)| self.cores.get(i).map_or(0.0, |&p| busy(p, t))).collect();
         self.cores = now;
-        out
+        // Kernel time includes the DPC and interrupt time.
+        let interrupts = buf.iter().fold((0, 0), |(spent, total), c| (spent + (c.dpc + c.interrupt) as u64, total + (c.kernel + c.user) as u64));
+        let (spent, total) = (interrupts.0.saturating_sub(self.interrupts.0), interrupts.1.saturating_sub(self.interrupts.1));
+        let share = if self.interrupts.1 > 0 && total > 0 { (spent as f64 / total as f64 * 100.0).clamp(0.0, 100.0) as f32 } else { 0.0 };
+        self.interrupts = interrupts;
+        (out, share)
     }
 }

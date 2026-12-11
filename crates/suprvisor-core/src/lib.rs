@@ -53,6 +53,10 @@ pub struct System {
     pub cpu: f32,
     /// 0-100 per logical processor.
     pub cores: Vec<f32>,
+    /// Share of the machine, 0-100, that no process row shows: time in interrupts and DPCs, and the
+    /// CPU time that processes used between their last read and their exit.
+    pub interrupts: f32,
+    pub exited: f32,
     pub ram_used: u64,
     pub ram_total: u64,
     /// Busiest GPU engine summed over all processes, 0-100.
