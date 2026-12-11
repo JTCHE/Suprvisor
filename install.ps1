@@ -40,7 +40,8 @@ function Say($text) { Add-Content $Log $text }
 try {
     # 1. The binary. Program Files is writable by admins only, so a normal process cannot replace
     #    the exe that the tasks and the IFEO redirect run elevated.
-    if (Test-Path $exe) { & $exe --exit; Start-Sleep -Milliseconds 500 }
+    # Wait for the old copy to exit: a fixed sleep lost the race on a loaded machine.
+    if (Test-Path $exe) { & $exe --exit; Get-Process suprvisor -ErrorAction SilentlyContinue | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue }
     New-Item -ItemType Directory -Force $dir | Out-Null
     Copy-Item "$PSScriptRoot\target\release\suprvisor.exe" $exe -Force
     Say "Copied $exe"

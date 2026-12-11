@@ -32,7 +32,8 @@ if (-not $Elevated) {
 
 function Say($text) { Add-Content $Log $text }
 try {
-    if (Test-Path $exe) { & $exe --exit; Start-Sleep -Milliseconds 500 }
+    # Wait for it to exit: a fixed sleep lost the race on a loaded machine.
+    if (Test-Path $exe) { & $exe --exit; Get-Process suprvisor -ErrorAction SilentlyContinue | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue }
 
     $values = Get-ItemProperty $ifeo -ErrorAction SilentlyContinue
     if ($values.SuprvisorPreviousDebugger) {
