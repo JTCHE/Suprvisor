@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use suprvisor_core::{Collector, Proc, System};
+use suprvisor_core::{Collector, Proc, Sensors, System};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -16,6 +16,7 @@ use crate::{WM_APP_DATA, WM_APP_ICONS, shell, trace};
 #[derive(Clone, Default)]
 pub struct Snapshot {
     pub system: System,
+    pub sensors: Sensors, // read only while the Performance tab is on screen
     pub procs: Arc<Vec<Proc>>,
     pub titles: Arc<HashMap<u32, String>>,
     pub icons: Arc<HashMap<String, Arc<shell::Icon>>>,
@@ -204,6 +205,11 @@ impl Collect {
         let t = Instant::now();
         self.snap.system = self.collector.system(all);
         trace::record("system", t, all as u64);
+        if self.shown && !self.table {
+            let t = Instant::now();
+            self.snap.sensors = self.collector.sensors();
+            trace::record("sensors", t, 0);
+        }
         if self.sampled.is_none_or(|t| t.elapsed() >= Duration::from_millis(900)) {
             self.sampled = Some(Instant::now());
             if self.history.len() == HISTORY {

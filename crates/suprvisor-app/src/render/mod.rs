@@ -11,7 +11,7 @@ mod theme;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use suprvisor_core::System;
+use suprvisor_core::{Sensors, System};
 use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -106,6 +106,7 @@ pub struct Renderer {
 pub struct Frame<'a> {
     pub table: &'a Table,
     pub system: &'a System,
+    pub sensors: &'a Sensors,
     pub icons: &'a HashMap<String, Arc<Icon>>,
     pub app_icon: Option<&'a Icon>,
     /// Shown columns at their drawn positions (moving while a column is dragged or slides).

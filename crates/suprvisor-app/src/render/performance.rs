@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use suprvisor_core::System;
+use suprvisor_core::{Sensors, System};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::core::Result;
@@ -15,6 +15,7 @@ struct Graph {
     name: &'static str,
     value: String,
     detail: String,
+    facts: String, // a second detail line
     max: f64, // value at the top of the graph
     series: Vec<f64>,
 }
@@ -25,40 +26,100 @@ fn nice(v: f64) -> f64 {
     [1.0, 2.0, 5.0, 10.0].iter().map(|m| m * p).find(|&m| m >= v).unwrap_or(10.0 * p)
 }
 
-fn graphs(s: &System, h: &VecDeque<System>) -> [Graph; 6] {
+/// The parts that have a value, joined by dots.
+fn joined(parts: &[String]) -> String {
+    parts.iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join("  ·  ")
+}
+
+/// "up 3 d 4 h", "up 5 h 12 min".
+fn uptime(secs: u64) -> String {
+    let (days, hours, minutes) = (secs / 86_400, secs / 3600 % 24, secs / 60 % 60);
+    if days > 0 { format!("up {days} d {hours} h") } else { format!("up {hours} h {minutes} min") }
+}
+
+/// `text` when `value` is above 0 (a sensor reports 0 when it has no reading), else nothing.
+fn reported(value: f32, text: impl FnOnce() -> String) -> String {
+    if value > 0.0 { text() } else { String::new() }
+}
+
+/// The sensor readings as card text.
+struct SensorText {
+    clock: String,
+    engine: String,
+    gpu: String,
+    memory: String,
+}
+
+impl SensorText {
+    fn of(sensors: &Sensors) -> Self {
+        let gpu = &sensors.gpu;
+        let readings = [
+            reported(gpu.temperature, || format!("{:.0} °C", gpu.temperature)),
+            reported(gpu.power, || format!("power {:.0}%", gpu.power)),
+            reported(gpu.fan_rpm as f32, || format!("fan {} rpm", gpu.fan_rpm)),
+        ];
+        Self {
+            clock: reported(sensors.cpu_mhz, || format!("{:.2} GHz  ·  base {:.2} GHz", sensors.cpu_mhz / 1000.0, sensors.cpu_nominal_mhz / 1000.0)),
+            engine: joined(&["busiest engine".into(), reported(gpu.engine_mhz, || format!("{:.0} MHz", gpu.engine_mhz))]),
+            gpu: joined(&readings),
+            memory: reported(gpu.memory_mhz, || format!("memory clock {:.0} MHz", gpu.memory_mhz)),
+        }
+    }
+}
+
+fn graphs(s: &System, sensors: &Sensors, h: &VecDeque<System>) -> [Graph; 6] {
     let series = |f: &dyn Fn(&System) -> f64| h.iter().map(f).collect::<Vec<f64>>();
     let share = |used: u64, total: u64| if total > 0 { format!("{:.0}% in use", used as f64 * 100.0 / total as f64) } else { String::new() };
     let rate = |f: &dyn Fn(&System) -> f64| nice(series(f).into_iter().fold(1e6, f64::max));
     let disk = |s: &System| (s.disk_read + s.disk_write) as f64;
     let net = |s: &System| (s.net_recv + s.net_sent) as f64;
+    let text = SensorText::of(sensors);
     [
-        Graph { name: "CPU", value: pct(s.cpu), detail: format!("{} logical processors", s.cores.len()), max: 100.0, series: series(&|s| s.cpu as f64) },
+        Graph {
+            name: "CPU",
+            value: pct(s.cpu),
+            detail: text.clock,
+            facts: joined(&[format!("{} logical processors", s.cores.len()), uptime(s.uptime)]),
+            max: 100.0,
+            series: series(&|s| s.cpu as f64),
+        },
         Graph {
             name: "Memory",
             value: format!("{:.1} / {:.0} GB", gb(s.ram_used), gb(s.ram_total)),
             detail: share(s.ram_used, s.ram_total),
+            facts: format!("committed {:.0} / {:.0} GB", gb(s.commit_used), gb(s.commit_limit)),
             max: s.ram_total as f64,
             series: series(&|s| s.ram_used as f64),
         },
-        Graph { name: "GPU", value: pct(s.gpu), detail: "busiest engine".into(), max: 100.0, series: series(&|s| s.gpu as f64) },
+        Graph {
+            name: "GPU",
+            value: pct(s.gpu),
+            detail: text.engine,
+            facts: text.gpu,
+            max: 100.0,
+            series: series(&|s| s.gpu as f64),
+        },
         Graph {
             name: "VRAM",
             value: format!("{:.1} / {:.0} GB", gb(s.vram_used), gb(s.vram_total)),
             detail: share(s.vram_used, s.vram_total),
+            facts: text.memory,
             max: s.vram_total as f64,
             series: series(&|s| s.vram_used as f64),
         },
         Graph {
             name: "Disk",
             value: format!("{} MB/s", mbs(s.disk_read + s.disk_write)),
-            detail: format!("read {}  ·  write {} MB/s  ·  scale {} MB/s", mbs(s.disk_read), mbs(s.disk_write), mbs(rate(&disk) as u64)),
+            detail: format!("read {}  ·  write {} MB/s", mbs(s.disk_read), mbs(s.disk_write)),
+            facts: format!("scale {} MB/s", mbs(rate(&disk) as u64)),
             max: rate(&disk),
             series: series(&disk),
         },
         Graph {
             name: "Network",
             value: format!("{} MB/s", mbs(s.net_recv + s.net_sent)),
-            detail: format!("receive {}  ·  send {} MB/s  ·  scale {} MB/s", mbs(s.net_recv), mbs(s.net_sent), mbs(rate(&net) as u64)),
+            detail: format!("receive {}  ·  send {} MB/s", mbs(s.net_recv), mbs(s.net_sent)),
+            facts: format!("scale {} MB/s", mbs(rate(&net) as u64)),
             max: rate(&net),
             series: series(&net),
         },
@@ -130,13 +191,14 @@ impl Renderer {
     /// one small graph per logical processor.
     pub(super) fn performance(&mut self, t: &ID2D1DeviceContext, size: D2D_SIZE_F, f: &Frame, b: &Brushes) -> Result<()> {
         let cards = cards(f.nav_w, size.width, size.height);
-        for (i, (g, c)) in graphs(f.system, f.history).iter().zip(&cards).enumerate() {
+        for (i, (g, c)) in graphs(f.system, f.sensors, f.history).iter().zip(&cards).enumerate() {
             let (l, top, r) = (c.left, c.top, c.right);
             unsafe { t.FillRoundedRectangle(&rounded(l, top, r, c.bottom, 6.0), &b.hover) };
             self.text(t, g.name, SECTION, rect(l + 12.0, top + 6.0, r - 12.0, top + 30.0), &b.text);
             self.text(t, &g.value, HEAD_VALUE, rect(l + 12.0, top + 6.0, r - 12.0, top + 30.0), &b.text);
             self.text(t, &g.detail, HEAD_LABEL_LEFT, rect(l + 12.0, top + 30.0, r - 12.0, top + 48.0), &b.dim);
-            let area = rect(l + 12.0, top + 58.0, r - 12.0, c.bottom - 12.0);
+            self.text(t, &g.facts, HEAD_LABEL_LEFT, rect(l + 12.0, top + 50.0, r - 12.0, top + 68.0), &b.dim);
+            let area = rect(l + 12.0, top + 76.0, r - 12.0, c.bottom - 12.0);
             if area.bottom - area.top < 8.0 {
                 continue;
             }
@@ -208,5 +270,8 @@ mod tests {
         assert_eq!(super::grid(24, 1100.0, 140.0, 1.6), 12, "24 cores in a wide strip: two rows of 12");
         assert_eq!(super::grid(1, 100.0, 100.0, 1.6), 1);
         assert_eq!(super::grid(24, 338.0, 200.0, 1.6), 6, "a CPU card: four full rows of 6, not five rows of 5");
+        assert_eq!(super::uptime(3 * 86_400 + 4 * 3600 + 59), "up 3 d 4 h");
+        assert_eq!(super::uptime(5 * 3600 + 12 * 60), "up 5 h 12 min");
+        assert_eq!(super::joined(&["a b".into(), String::new(), "c".into()]), "a b  ·  c", "an empty part leaves no dot");
     }
 }

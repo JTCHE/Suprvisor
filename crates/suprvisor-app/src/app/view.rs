@@ -219,6 +219,7 @@ impl App {
         let frame = render::Frame {
             table: &self.table,
             system: &self.snap.system,
+            sensors: &self.snap.sensors,
             icons: &self.snap.icons,
             app_icon: self.app_icon.as_ref(),
             cols: &cols,
